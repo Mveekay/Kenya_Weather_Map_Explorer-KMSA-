@@ -122,119 +122,207 @@ def _frame_df(lons, lats, fields):
     return pd.DataFrame(data)
 
 
+def _find_var(ds, names):
+    """Return the first matching data variable from a list of aliases."""
+    for name in names:
+        if name in ds.data_vars:
+            return ds[name]
+    return None
+
+
+def _field_at(da, i, lats, lons):
+    """Extract a 2-D field and put it in [lat, lon] order."""
+    if "time" in da.dims:
+        da = da.isel(time=i)
+    # Select singleton dimensions (e.g. height=2m) without guessing across levels.
+    for dim in list(da.dims):
+        if dim not in ("lat", "lon"):
+            if da.sizes[dim] == 1:
+                da = da.isel({dim: 0})
+            else:
+                raise ValueError(f"variable {da.name!r} has unsupported dimension {dim!r}={da.sizes[dim]}")
+    if set(da.dims) != {"lat", "lon"}:
+        raise ValueError(f"variable {da.name!r} must have lat/lon dimensions; got {da.dims}")
+    return np.asarray(da.transpose("lat", "lon").values, dtype=np.float64)
+
+
+def _convert_pressure_hpa(arr, da):
+    units = str(da.attrs.get("units", "")).lower().replace(" ", "")
+    if units in ("pa", "pascal", "pascals") or (not units and np.nanmedian(arr) > 2000):
+        return arr / 100.0
+    return arr
+
+
+def _convert_precip_mm(arr, da):
+    units = str(da.attrs.get("units", "")).lower().replace(" ", "")
+    if units in ("m", "meter", "metre", "meters", "metres", "mofwaterequivalent"):
+        return arr * 1000.0
+    # Many forecast pipelines store tp_sum in mm even when units metadata is absent.
+    return arr
+
+
 def load_wrf_frames(nc_path, hourly=False, stride=3):
     """
-    Return (days, frame_labels, notes, start_ms).
-    Default: daily aggregates in Africa/Nairobi (EAT).
-    --hourly: instantaneous fields every `stride` hours (precip = hourly delta of tp).
+    Load either raw WRF fields (tp/t2/tcc/msl/u10/v10) or pre-aggregated
+    daily fields (tp_sum/t2_max/t2_min/t2_mean/tcc_mean/msl_mean/u10_mean/v10_mean).
+    Daily aggregate variables are kept as supplied; they are NOT aggregated twice.
     """
     notes = []
     path = Path(nc_path)
     if not path.exists():
         sys.exit(f"NetCDF not found: {path}")
     ds = xr.open_dataset(path)
-    for req in ("time", "lat", "lon"):
-        if req not in ds.coords and req not in ds.variables:
-            sys.exit(f"{path}: missing coordinate/variable '{req}'")
-    lats = np.asarray(ds["lat"].values, dtype=np.float64)
-    lons = np.asarray(ds["lon"].values, dtype=np.float64)
-    if lats[0] > lats[-1]:
-        ds = ds.reindex(lat=lats[::-1]); lats = lats[::-1]
-    times = pd.to_datetime(np.asarray(ds["time"].values))
-    eat = times + pd.Timedelta(hours=3)
-    have = set(ds.data_vars)
-    notes.append(f"opened {path.name}: time={len(times)} lat={len(lats)} lon={len(lons)}")
-    notes.append(f"variables: {', '.join(sorted(have))}")
-    for missing, label in (("swdown", "Radiation (swdown)"), ("psfc", "Surface air pressure (psfc)"),
-                           ("olr", "Outgoing longwave (olr)")):
-        if missing not in have:
-            notes.append(f"not in file — skipped: {label}")
+    try:
+        for req in ("time", "lat", "lon"):
+            if req not in ds.coords and req not in ds.variables:
+                sys.exit(f"{path}: missing coordinate/variable '{req}'")
+        lats = np.asarray(ds["lat"].values, dtype=np.float64)
+        lons = np.asarray(ds["lon"].values, dtype=np.float64)
+        if lats.ndim != 1 or lons.ndim != 1:
+            sys.exit("This loader expects 1-D lat and lon coordinates")
+        if lats[0] > lats[-1]:
+            ds = ds.reindex(lat=lats[::-1])
+            lats = lats[::-1]
+        times = pd.to_datetime(np.asarray(ds["time"].values))
+        eat = times + pd.Timedelta(hours=3)
+        have = set(ds.data_vars)
+        notes.append(f"opened {path.name}: time={len(times)} lat={len(lats)} lon={len(lons)}")
+        notes.append(f"variables: {', '.join(sorted(have))}")
 
-    tp = ds["tp"].astype("float64") if "tp" in have else None
-    t2 = ds["t2"].astype("float64") if "t2" in have else None
-    tcc = ds["tcc"].astype("float64") if "tcc" in have else None
-    msl = ds["msl"].astype("float64") if "msl" in have else None
-    u10 = ds["u10"].astype("float64") if "u10" in have else None
-    v10 = ds["v10"].astype("float64") if "v10" in have else None
+        # Prefer explicitly aggregated fields when present.
+        tp_sum = _find_var(ds, ("tp_sum", "precip_sum", "rain_sum"))
+        tmax_da = _find_var(ds, ("t2_max", "tmax", "tasmax"))
+        tmin_da = _find_var(ds, ("t2_min", "tmin", "tasmin"))
+        tmean_da = _find_var(ds, ("t2_mean", "t2", "t2m", "tas"))
+        cloud_mean = _find_var(ds, ("tcc_mean", "tcc", "cloud_fraction"))
+        msl_mean = _find_var(ds, ("msl_mean", "msl", "mslp"))
+        u_mean = _find_var(ds, ("u10_mean", "u10"))
+        v_mean = _find_var(ds, ("v10_mean", "v10"))
 
-    days, labels = [], []
-    if hourly:
-        idx = list(range(0, len(times), max(1, int(stride))))
-        if idx[-1] != len(times) - 1:
-            idx.append(len(times) - 1)
-        notes.append(f"hourly mode: {len(idx)} frames (stride={stride})")
-        prev_tp = None
-        for i in idx:
-            fields = {}
-            if tp is not None:
-                cur = tp.isel(time=i).values
-                fields["rain"] = np.zeros_like(cur) if prev_tp is None else np.maximum(cur - prev_tp, 0.0)
-                prev_tp = cur
-            if t2 is not None:
-                tc = _to_celsius(t2.isel(time=i).values)
-                fields["t2"] = tc; fields["tmax"] = tc; fields["tmin"] = tc
-            if tcc is not None:
-                c = tcc.isel(time=i).values
-                fields["cloud"] = np.clip(c * (100.0 if np.nanmax(c) <= 1.5 else 1.0), 0, 100)
-            if msl is not None:
-                fields["msl"] = msl.isel(time=i).values / 100.0
-            if u10 is not None and v10 is not None:
-                uu, vv = u10.isel(time=i).values, v10.isel(time=i).values
-                fields["u10"], fields["v10"] = uu, vv
-                fields["wspd"] = np.hypot(uu, vv)
-                fields["wdir"] = (270.0 - np.degrees(np.arctan2(vv, uu))) % 360.0
-            days.append(_frame_df(lons, lats, fields))
-            labels.append(eat[i].strftime("%a %d %b %H:%M EAT"))
-    else:
-        # group by EAT calendar date
-        groups = {}
-        for i, t in enumerate(eat):
-            groups.setdefault(t.strftime("%Y-%m-%d"), []).append(i)
-        # drop trailing partial day with < 3 hours unless it is the only day
-        keys = sorted(groups)
-        notes.append(f"daily mode (EAT): {', '.join(keys)}")
-        last_tp = None
-        for key in keys:
-            ii = groups[key]
-            if len(keys) > 1 and len(ii) < 3 and key == keys[-1]:
-                notes.append(f"skipped short trailing day {key} ({len(ii)} hours)")
-                continue
-            fields = {}
-            if tp is not None:
-                end = tp.isel(time=ii[-1]).values
-                fields["rain"] = end if last_tp is None else np.maximum(end - last_tp, 0.0)
-                last_tp = end
-            if t2 is not None:
-                block = _to_celsius(t2.isel(time=ii).values)
-                fields["tmax"] = np.nanmax(block, axis=0)
-                fields["tmin"] = np.nanmin(block, axis=0)
-                fields["t2"] = np.nanmean(block, axis=0)
-            if tcc is not None:
-                c = tcc.isel(time=ii).values
-                scale = 100.0 if np.nanmax(c) <= 1.5 else 1.0
-                fields["cloud"] = np.clip(np.nanmean(c, axis=0) * scale, 0, 100)
-            if msl is not None:
-                fields["msl"] = np.nanmean(msl.isel(time=ii).values, axis=0) / 100.0
-            if u10 is not None and v10 is not None:
-                uu = np.nanmean(u10.isel(time=ii).values, axis=0)
-                vv = np.nanmean(v10.isel(time=ii).values, axis=0)
-                fields["u10"], fields["v10"] = uu, vv
-                fields["wspd"] = np.hypot(uu, vv)
-                fields["wdir"] = (270.0 - np.degrees(np.arctan2(vv, uu))) % 360.0
-            days.append(_frame_df(lons, lats, fields))
-            d0 = pd.Timestamp(key)
-            labels.append(d0.strftime("%a %d %b") + " (EAT day)")
-        # In daily mode hide instantaneous t2 alias if tmax/tmin exist (cleaner dropdown)
-        days = [
-            (d.drop(columns=["t2"]) if {"tmax", "tmin", "t2"} <= set(d.columns) else d)
-            for d in days
-        ]
+        aggregated = any(v is not None for v in (tp_sum, tmax_da, tmin_da, tmean_da, cloud_mean, msl_mean))
+        if aggregated:
+            notes.append("detected pre-aggregated WRF fields; preserving supplied daily statistics")
+            if hourly:
+                notes.append("--hourly requested, but this file contains daily aggregates; output remains daily")
+        else:
+            # Raw/sub-daily WRF input path.
+            tp = _find_var(ds, ("tp", "total_precipitation"))
+            t2 = _find_var(ds, ("t2", "t2m"))
+            cloud_mean = _find_var(ds, ("tcc", "cloud_fraction"))
+            msl_mean = _find_var(ds, ("msl", "mslp"))
+            u_mean = _find_var(ds, ("u10",))
+            v_mean = _find_var(ds, ("v10",))
+            tp_sum = None
+            tmax_da = tmin_da = tmean_da = None
 
-    if not days:
-        sys.exit("no frames could be built from the NetCDF")
-    start_ms = int(pd.Timestamp(eat[0].strftime("%Y-%m-%d"), tz="UTC").timestamp() * 1000)
-    ds.close()
-    return days, labels, notes, start_ms, lons, lats
+        days, labels = [], []
+        if aggregated:
+            indices = list(range(len(times)))
+            for i in indices:
+                fields = {}
+                if tp_sum is not None:
+                    fields["rain"] = _convert_precip_mm(_field_at(tp_sum, i, lats, lons), tp_sum)
+                if tmax_da is not None:
+                    fields["tmax"] = _to_celsius(_field_at(tmax_da, i, lats, lons))
+                if tmin_da is not None:
+                    fields["tmin"] = _to_celsius(_field_at(tmin_da, i, lats, lons))
+                if tmean_da is not None:
+                    fields["t2"] = _to_celsius(_field_at(tmean_da, i, lats, lons))
+                if cloud_mean is not None:
+                    c = _field_at(cloud_mean, i, lats, lons)
+                    if np.isfinite(c).any() and np.nanmax(c) <= 1.5:
+                        c = c * 100.0
+                    fields["cloud"] = np.clip(c, 0, 100)
+                if msl_mean is not None:
+                    fields["msl"] = _convert_pressure_hpa(_field_at(msl_mean, i, lats, lons), msl_mean)
+                if u_mean is not None and v_mean is not None:
+                    uu = _field_at(u_mean, i, lats, lons)
+                    vv = _field_at(v_mean, i, lats, lons)
+                    fields["u10"], fields["v10"] = uu, vv
+                    fields["wspd"] = np.hypot(uu, vv)
+                    fields["wdir"] = (270.0 - np.degrees(np.arctan2(vv, uu))) % 360.0
+                days.append(_frame_df(lons, lats, fields))
+                labels.append(eat[i].strftime("%a %d %b") + " (EAT day)")
+        else:
+            # Original raw WRF processing path.
+            if hourly:
+                idx = list(range(0, len(times), max(1, int(stride))))
+                if idx[-1] != len(times) - 1:
+                    idx.append(len(times) - 1)
+                notes.append(f"hourly mode: {len(idx)} frames (stride={stride})")
+                prev_tp = None
+                for i in idx:
+                    fields = {}
+                    if tp is not None:
+                        cur = _field_at(tp, i, lats, lons)
+                        fields["rain"] = np.zeros_like(cur) if prev_tp is None else np.maximum(cur - prev_tp, 0.0)
+                        prev_tp = cur
+                    if t2 is not None:
+                        tc = _to_celsius(_field_at(t2, i, lats, lons))
+                        fields["t2"] = tc; fields["tmax"] = tc; fields["tmin"] = tc
+                    if cloud_mean is not None:
+                        c = _field_at(cloud_mean, i, lats, lons)
+                        if np.isfinite(c).any() and np.nanmax(c) <= 1.5: c = c * 100.0
+                        fields["cloud"] = np.clip(c, 0, 100)
+                    if msl_mean is not None:
+                        fields["msl"] = _convert_pressure_hpa(_field_at(msl_mean, i, lats, lons), msl_mean)
+                    if u_mean is not None and v_mean is not None:
+                        uu, vv = _field_at(u_mean, i, lats, lons), _field_at(v_mean, i, lats, lons)
+                        fields["u10"], fields["v10"] = uu, vv
+                        fields["wspd"] = np.hypot(uu, vv)
+                        fields["wdir"] = (270.0 - np.degrees(np.arctan2(vv, uu))) % 360.0
+                    days.append(_frame_df(lons, lats, fields))
+                    labels.append(eat[i].strftime("%a %d %b %H:%M EAT"))
+            else:
+                groups = {}
+                for i, t in enumerate(eat):
+                    groups.setdefault(t.strftime("%Y-%m-%d"), []).append(i)
+                keys = sorted(groups)
+                notes.append(f"daily mode (EAT): {', '.join(keys)}")
+                last_tp = None
+                for key in keys:
+                    ii = groups[key]
+                    if len(keys) > 1 and len(ii) < 3 and key == keys[-1]:
+                        notes.append(f"skipped short trailing day {key} ({len(ii)} hours)")
+                        continue
+                    fields = {}
+                    if tp is not None:
+                        end = _field_at(tp, ii[-1], lats, lons)
+                        fields["rain"] = end if last_tp is None else np.maximum(end - last_tp, 0.0)
+                        last_tp = end
+                    if t2 is not None:
+                        block = np.stack([_field_at(t2, j, lats, lons) for j in ii])
+                        block = _to_celsius(block)
+                        fields["tmax"] = np.nanmax(block, axis=0)
+                        fields["tmin"] = np.nanmin(block, axis=0)
+                        fields["t2"] = np.nanmean(block, axis=0)
+                    if cloud_mean is not None:
+                        c = np.stack([_field_at(cloud_mean, j, lats, lons) for j in ii])
+                        if np.isfinite(c).any() and np.nanmax(c) <= 1.5: c = c * 100.0
+                        fields["cloud"] = np.clip(np.nanmean(c, axis=0), 0, 100)
+                    if msl_mean is not None:
+                        pblock = np.stack([_field_at(msl_mean, j, lats, lons) for j in ii])
+                        fields["msl"] = _convert_pressure_hpa(np.nanmean(pblock, axis=0), msl_mean)
+                    if u_mean is not None and v_mean is not None:
+                        uu = np.nanmean(np.stack([_field_at(u_mean, j, lats, lons) for j in ii]), axis=0)
+                        vv = np.nanmean(np.stack([_field_at(v_mean, j, lats, lons) for j in ii]), axis=0)
+                        fields["u10"], fields["v10"] = uu, vv
+                        fields["wspd"] = np.hypot(uu, vv)
+                        fields["wdir"] = (270.0 - np.degrees(np.arctan2(vv, uu))) % 360.0
+                    days.append(_frame_df(lons, lats, fields))
+                    labels.append(pd.Timestamp(key).strftime("%a %d %b") + " (EAT day)")
+                days = [(d.drop(columns=["t2"]) if {"tmax", "tmin", "t2"} <= set(d.columns) else d) for d in days]
+
+        if not days:
+            sys.exit("no frames could be built from the NetCDF")
+        start_ms = int(pd.Timestamp(eat[0].strftime("%Y-%m-%d"), tz="UTC").timestamp() * 1000)
+        # Explain any unavailable parameters rather than silently implying they exist.
+        for var, label in (("swdown", "Radiation (shortwave)"), ("psfc_mean", "Surface pressure"), ("olr", "Outgoing longwave radiation")):
+            if var not in have:
+                notes.append(f"not in file — skipped: {label}")
+        return days, labels, notes, start_ms, lons, lats
+    finally:
+        ds.close()
 
 
 def resolve_registry(days, only=None):
