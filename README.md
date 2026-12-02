@@ -1,121 +1,119 @@
-# Kenya Rainfall and Weather Explorer
+# WRF watcher
 
-This repository contains two Python builders and a ready-to-open HTML page for viewing Kenya forecast data. The builders use different input formats:
+Builds the interactive WRF explorer (`build_wrf_explorer_animated.py`, included unmodified in this folder) for every new NetCDF file that lands in a watched folder. Windows and Linux, Python 3.9+, watcher uses the standard library only.
 
-- `build_wrf_explorer.py` (recommended for the new workflow) reads a WRF NetCDF file and creates an interactive explorer for the variables available in that file.
-- `new_parameter.py` reads seven daily text files and creates the older seven-day rainfall and temperature explorer.
-- `index.html` is the existing pre-built seven-day page. Its data is embedded and does not refresh by itself.
+The builder itself needs what it always needed (xarray, netCDF4, numpy, pandas, matplotlib, Pillow ... whatever it imports). Install those into the Python you will schedule.
 
-## Build an explorer from a WRF NetCDF file
-
-### 1. Install Python packages
-
-Use Python 3.10 or newer. From the repository folder, create and activate a virtual environment, then install the packages:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install xarray netCDF4 numpy pandas scipy matplotlib cartopy shapely pillow
+```
+wrf_watcher/
+  wrf_watcher.py                    the watcher
+  build_wrf_explorer_animated.py    your builder (untouched)
+  config.json                       settings (edit watch_dir and output_dir first)
+  windows/run_wrf_watcher.bat       wrapper used by Task Scheduler
+  windows/install_windows_task.bat  creates the scheduled task (3-6 h)
+  linux/wrf-watcher.service         systemd user service
+  linux/wrf-watcher.timer           systemd timer
+  linux/install_linux.sh            copies the units and enables the timer
+  linux/crontab.example             cron alternative
 ```
 
-In Windows PowerShell, activate the environment with `.\.venv\Scripts\Activate.ps1`.
+## How it behaves
 
-### 2. Prepare the input
+One run = one cycle: list `watch_dir`, find new or changed files, build each one oldest to newest, exit. A file counts as new when it is not in `state.json` or its size, mtime or SHA-1 (first + last 1 MB) changed. It is marked done only if the builder exits 0 and the HTML exists.
 
-The NetCDF file must include `time`, `lat`, and `lon` coordinates. Latitude and longitude must be one-dimensional. The script recognizes common WRF variable names for precipitation, temperature, cloud cover, pressure, and 10-metre wind; it builds layers only for variables it finds.
+Before building, a file must be older than `min_file_age_minutes`, keep the same size across a `stability_wait_seconds` (30 s) wait, and open with xarray. Otherwise it is skipped, the reason is logged, and it is tried again next cycle (this is not counted as a failure). The xarray open check runs in a child process with the configured `python`.
 
-Raw sub-daily WRF data is grouped into daily frames by default. Dates shown in the explorer use East Africa Time (UTC+3). Pre-aggregated daily fields, such as `tp_sum`, `t2_max`, and `t2_min`, are used as supplied and are not aggregated again.
+Output goes to a temporary folder inside `output_dir` and is then renamed into `output_dir/<netcdf-stem>/` (the HTML plus its `..._files` folder). If the run folder already exists it is swapped by two renames, so the gap in which the folder is missing is a few milliseconds. `output_dir/latest` points at the newest run (symlink on Linux, copy on Windows; it is never moved back to an older file). Run folders beyond `keep_last_n_runs` are deleted, oldest first, never `latest`.
 
-### 3. Generate the HTML explorer
+Failures: a failed build adds 1 to that file's failure counter in `state.json`. After `max_failures` (default 3) failed attempts, on three separate cycles, the file is marked `failed` and left alone until it changes. Exit code: 0 nothing failed, 1 something failed this cycle (or the run was interrupted, or `post_command` failed), 2 configuration error. If another run holds the lock, the new run logs it and exits 0 at once.
 
-```bash
-python build_wrf_explorer.py --nc path/to/forecast.nc --out kenya_wrf_explorer.html
+Files written: `log_dir/watcher.log` (rotating, 1 MB x 5, Africa/Nairobi time, one `cycle summary` line per cycle), `log_dir/<stem>.log` (builder stdout/stderr, appended per attempt), `state.json`, `log_dir/wrf_watcher.lock`.
+
+## config.json keys
+
+Relative paths are relative to the folder containing config.json. On Windows write paths with forward slashes (`D:/wrf/incoming`) or doubled backslashes. Unknown keys are rejected (typo protection). JSON has no comments, so they are here.
+
+| key | default | meaning |
+|---|---|---|
+| `watch_dir` | required | folder where new `.nc` files arrive |
+| `output_dir` | required | per-run folders and `latest` are created here |
+| `cache_dir` | `cache` | passed to the builder as `--cache` (GADM / Natural Earth) |
+| `log_dir` | `logs` | watcher.log, per-file logs, lock file |
+| `file_glob` | `*.nc` | which files in `watch_dir` (not recursive) |
+| `python` | `null` = the interpreter running the watcher | Python used to run the builder |
+| `builder_script` | `null` = `build_wrf_explorer_animated.py` next to `wrf_watcher.py` | |
+| `extra_args` | `[]` | extra builder flags, e.g. `["--mode","daily","--gif-width","720"]`. `--nc`, `--out`, `--cache`, `--assets-dir` are set by the watcher and rejected here |
+| `check_interval_hours` | `3` | 3 to 6 only, else exit code 2. Drives the sleep of `--loop`; with Task Scheduler/systemd/cron the schedule itself sets the real interval, keep the two equal |
+| `min_file_age_minutes` | `10` | skip files modified more recently than this |
+| `keep_last_n_runs` | `20` | run folders kept |
+| `publish_latest` | `true` | maintain `output_dir/latest` |
+| `stability_wait_seconds` | `30` | gap between the two size checks (0 disables the wait; for tests) |
+| `max_failures` | `3` | failed attempts before a file is marked `failed` |
+| `builder_timeout_minutes` | `240` | kill a hung builder; 0 = no limit |
+| `html_name` | `kenya_wrf_explorer_animated.html` | output HTML name |
+| `post_command` | `[]` | argument list run after each success, no shell. Placeholders: `{nc}` `{stem}` `{html}` `{run_dir}` `{output_dir}` `{latest}`. Example: `["rsync","-a","{run_dir}/","user@web:/var/www/wrf/{stem}/"]` or `["robocopy","{run_dir}","D:/web/wrf/{stem}","/E"]` (robocopy returns 1-7 on success; wrap it in a small .bat that normalises that). A failing post_command makes the run exit 1 but the file stays done |
+| `state_file` | `state.json` | |
+
+## Command-line options
+
+`--config PATH`, `--loop`, `--jitter-minutes N`, `--dry-run`, `--once-file PATH`, `--stability-wait-seconds N`, `--self-test`.
+
+## Install: Windows
+
+1. Install Python 3.9+ and the builder's packages. Edit `windows\run_wrf_watcher.bat` and set `WRF_PYTHON` to the full path of that python.exe.
+2. Edit `config.json` (`watch_dir`, `output_dir`).
+3. Test by hand (see "Test it" below).
+4. Open Command Prompt as the account that should run the job and run:
+
+```
+windows\install_windows_task.bat 3
 ```
 
-Replace `path/to/forecast.nc` with your WRF NetCDF file. The builder reports the variables and frames it found, then writes the standalone HTML file named after `--out`.
+This executes (path quoting for folders with spaces is handled by the `\"...\"` around the wrapper path):
 
-For raw sub-daily input, you can make more frequent frames by selecting every third time step:
-
-```bash
-python build_wrf_explorer.py --nc path/to/forecast.nc --hourly --stride 3 --out hourly_explorer.html
+```
+schtasks /create /tn "WRF Watcher" /tr "\"C:\path\to\wrf_watcher\windows\run_wrf_watcher.bat\"" /sc HOURLY /mo 3 /st 00:05 /ru "%USERDOMAIN%\%USERNAME%" /rp * /rl LIMITED /f
 ```
 
-To include only selected available layers:
+`/ru` plus `/rp *` makes the task run whether the user is logged on or not: schtasks prompts for that Windows account's password and stores it with the task. The account needs the "Log on as a batch job" right (normally already true for a standard local account; a blank password is not allowed). If you change the account password, re-run the installer.
 
-```bash
-python build_wrf_explorer.py --nc path/to/forecast.nc --only rain tmax tmin wind --out rainfall.html
+Change the interval: run the installer again with the new number (`/f` overwrites). `windows\install_windows_task.bat 6`. Also set `"check_interval_hours": 6` in config.json to match.
+
+Run now: `schtasks /run /tn "WRF Watcher"`. Remove: `schtasks /delete /tn "WRF Watcher" /f`.
+
+## Install: Linux (systemd user units, runs as you, no root)
+
+```
+mkdir -p ~/wrf_watcher && cp -r . ~/wrf_watcher/      # if you are not already there
+~/wrf_watcher/linux/install_linux.sh 3
 ```
 
-Available layer keys are `rain`, `tmax`, `tmin`, `t2`, `cloud`, `msl`, and `wind`. The builder skips a requested layer if the input does not contain the data it needs.
+The units assume the folder is `~/wrf_watcher` and python is `/usr/bin/python3`; edit `ExecStart` / `WorkingDirectory` in `~/.config/systemd/user/wrf-watcher.service` otherwise (a venv python path is fine). The script also runs `loginctl enable-linger` so the timer keeps running when you log out.
 
-### Options
+Change to 6 hours: `~/wrf_watcher/linux/install_linux.sh 6` (or by hand: `sed -i 's/^OnUnitInactiveSec=.*/OnUnitInactiveSec=6h/' ~/.config/systemd/user/wrf-watcher.timer && systemctl --user daemon-reload && systemctl --user restart wrf-watcher.timer`), and set `check_interval_hours` to 6 in config.json.
 
-- `--nc FILE` — required input WRF NetCDF file.
-- `--out FILE` — output HTML filename; defaults to `kenya_wrf_explorer.html`.
-- `--only KEY [KEY ...]` — build only the listed available layers.
-- `--hourly` — keep sub-daily frames instead of grouping raw input by day. Pre-aggregated daily input remains daily.
-- `--stride N` — with `--hourly`, keep every Nth time step and include the final step; defaults to `3`.
-- `--cache DIR` — boundary-data cache directory; defaults to `cache`.
+Status: `systemctl --user list-timers wrf-watcher.timer`; logs: `journalctl --user -u wrf-watcher.service` and `~/wrf_watcher/logs/watcher.log`. Run now: `systemctl --user start wrf-watcher.service`.
 
-### Open the result
+Cron instead: `crontab -e` and paste the one line from `linux/crontab.example` (after replacing `/home/USER`).
 
-Run a small local web server from the folder containing the generated file:
+No scheduler at all: `python3 wrf_watcher.py --loop` (Ctrl+C or SIGTERM stops it cleanly; a running build is stopped and its temp output removed).
 
-```bash
-python -m http.server 8000
+## Test it
+
+```
+python wrf_watcher.py --self-test                 # fake empty .nc is detected and skipped as unreadable
+python wrf_watcher.py --dry-run                   # lists what would be processed; writes nothing
+python wrf_watcher.py --once-file D:/wrf/incoming/wrf_20261028T03Z.nc     # force one real build
+python wrf_watcher.py                             # one normal cycle
 ```
 
-Open <http://localhost:8000/kenya_wrf_explorer.html> in a browser. The generated page includes its map, forecast data, and interactive controls. It provides parameter and time navigation, play/pause and speed controls, map zoom and pan, county/constituency/ward selection, and forecast values when pointing at the map.
+First real run: the builder downloads GADM and Natural Earth boundaries into `cache_dir`, so the first run needs internet. Later runs use the cache and can run offline.
 
-The first build downloads Kenya administrative boundaries from GADM and map features from Natural Earth/Cartopy. An internet connection is needed for those first downloads; the files are cached for later runs. Rendering can take a few minutes, and the generated HTML can be large because it contains the map and forecast data.
+## Troubleshooting
 
-## Build the seven-day explorer from text files
-
-`new_parameter.py` is the earlier workflow. It expects seven daily files, one per forecast day. Each file must be whitespace-separated with five columns and no header:
-
-```text
-longitude  latitude  rainfall_mm  minimum_temperature_C  maximum_temperature_C
-```
-
-All seven files must use the same grid. Run the script with the files in day order and set the date for day one:
-
-```bash
-python new_parameter.py \
-  --files day1.txt day2.txt day3.txt day4.txt day5.txt day6.txt day7.txt \
-  --start-date YYYY-MM-DD \
-  --out rainfall_county_explorer.html
-```
-
-`--start-date` is optional in the script, but should be set to the actual first forecast date. Its default is an example date. Install its required packages with `python -m pip install numpy pandas scipy matplotlib cartopy shapely pillow`. It downloads and caches boundary data on its first run.
-
-## How the WRF builder works
-
-1. It opens the NetCDF file with xarray and looks for recognized variable names and units. It converts supported temperature, precipitation, cloud, and pressure values where needed.
-2. For raw sub-daily input, it derives rainfall intervals and groups the fields into daily frames in East Africa Time by default. With `--hourly`, it keeps a stride of sub-daily frames. Recognized pre-aggregated daily fields are used as supplied.
-3. It loads Kenya county, constituency, and ward boundaries, then calculates forecast summaries for those areas from the grid cells.
-4. It renders the map layers and embeds the forecast frames, area summaries, and browser controls in one HTML file at the path given by `--out`.
-
-## What the explorer shows
-
-The generated WRF page creates forecast layers from the variables present in the input, which can include precipitation, maximum/minimum or 2-metre temperature, cloud cover, mean sea-level pressure, and wind speed/direction. It calculates summary values for Kenya counties, constituencies, and wards from the forecast grid. It does not create or update `index.html`; use the `--out` filename for the new page.
-
-The checked-in `index.html` is a separate pre-built page made from the seven-day text-file workflow. Its embedded forecast values do not update automatically. Check the data source and forecast issue time before relying on any generated or published page. This project is not an official Kenya Meteorological Department service unless that status has been explicitly approved.
-
-## Publish with GitHub Pages
-
-The repository's `index.html` is the default page when the repository is published from the `main` branch and root folder. To publish a generated WRF explorer too, commit the generated HTML file to the repository and open it at `https://YOUR-USERNAME.github.io/rainfall-explorer/FILE-NAME.html`. Replace the placeholders with your GitHub username and HTML filename. Large generated pages contain the forecast data and map layers, so consider their size before committing them.
-
-To enable Pages, open the repository's **Settings → Pages**, select **Deploy from a branch**, choose `main` and `/(root)`, then save.
-
-## Repository files
-
-- `build_wrf_explorer.py` — WRF NetCDF to interactive HTML builder.
-- `new_parameter.py` — seven daily text files to interactive HTML builder.
-- `index.html` — pre-built seven-day explorer page.
-- `README.md` — setup and usage guide.
-- `.gitignore` — ignores common local/editor files.
-
-## License
-
-No license is included. Confirm that you have permission to publish and license the code, forecast data, and map assets before reusing or redistributing them.
+- Exit code 2 / "configuration error": the message names the key. `check_interval_hours` must be 3 to 6.
+- File never builds: look at `logs/watcher.log` for `skip ...` (too young, size still changing, unreadable by xarray) or `FAILED ...`; the builder's own output is in `logs/<stem>.log`.
+- File marked `failed`: fix the cause, then either change the file or delete its entry in `state.json` (or run with `--once-file`).
+- "another instance holds the lock": a previous run is still going (normal for a long build); nothing to do. After a crash the OS releases the lock by itself.
+- Scheduled run does nothing on Windows: check the task's "Last Run Result" in Task Scheduler; usually a wrong `WRF_PYTHON` path or an expired password.
+- Timestamps use Africa/Nairobi; if the `tzdata` package is missing on Windows the watcher falls back to a fixed UTC+3 (same offset, Kenya has no DST).

@@ -1,0 +1,20 @@
+{
+  "watch_dir": "/data/wrf/incoming",
+  "output_dir": "/data/wrf/explorer",
+  "cache_dir": "cache",
+  "log_dir": "logs",
+  "file_glob": "*.nc",
+  "python": null,
+  "builder_script": null,
+  "extra_args": [],
+  "check_interval_hours": 3,
+  "min_file_age_minutes": 10,
+  "keep_last_n_runs": 20,
+  "publish_latest": true,
+  "stability_wait_seconds": 30,
+  "max_failures": 3,
+  "builder_timeout_minutes": 240,
+  "html_name": "kenya_wrf_explorer_animated.html",
+  "post_command": [],
+  "state_file": "state.json"
+}

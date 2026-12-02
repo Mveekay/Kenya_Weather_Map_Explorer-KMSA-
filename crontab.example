@@ -1,0 +1,3 @@
+# Alternative to systemd: crontab -e, then paste ONE line (replace /home/USER).
+# Every 3 hours (change */3 to */6 for 6 hours). The watcher's own lock stops overlapping runs.
+0 */3 * * * /usr/bin/python3 /home/USER/wrf_watcher/wrf_watcher.py --config /home/USER/wrf_watcher/config.json >> /home/USER/wrf_watcher/logs/cron.out 2>&1

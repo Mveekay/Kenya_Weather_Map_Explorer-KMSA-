@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the WRF explorer watcher every 3 hours
+
+[Timer]
+OnBootSec=5min
+# Time counted from the END of the previous run. Allowed values: 3h, 4h, 5h, 6h.
+OnUnitInactiveSec=3h
+RandomizedDelaySec=2min
+Unit=wrf-watcher.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=WRF explorer watcher (build HTML for new NetCDF files)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Installed as a *user* unit: runs as your normal account, never as root.
+# Assumes the folder is ~/wrf_watcher. If it lives elsewhere, edit both paths below
+# (use the absolute path of the Python that has xarray etc.; a venv python works).
+WorkingDirectory=%h/wrf_watcher
+ExecStart=/usr/bin/python3 %h/wrf_watcher/wrf_watcher.py --config %h/wrf_watcher/config.json
+Nice=10
