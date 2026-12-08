@@ -1,6 +1,6 @@
 {
-  "watch_dir": "/data/wrf/incoming",
-  "output_dir": "/data/wrf/explorer",
+  "watch_dir": "D:/wrf/incoming",
+  "output_dir": "D:/wrf/explorer",
   "cache_dir": "cache",
   "log_dir": "logs",
   "file_glob": "*.nc",

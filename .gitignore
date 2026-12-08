@@ -10,6 +10,67 @@ Thumbs.db
 *.swo
 *~
 
-# Temporary files
-*.tmp
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+venv/
+env/
+.env/
+.venv/
+
+# Data files (large, not for git)
+*.nc
+*.nc4
+*.h5
+*.hdf5
+*.grib
+*.grib2
+*.grb
+*.txt
+*.csv
+*.xlsx
+*.xls
+
+# Output directories
+cache/
+*_output/
+*output*/
+gif_outputs/
+html_output/
+test_gifs/
+test_output/
+final_output/
+full_test/
+output_test/
+
+# Generated files
+*.html
+*.gif
+*.png
+*.jpg
+*.jpeg
+*.pdf
+*.pptx
+
+# Logs
 *.log
+logs/
+
+# Temporary
+*.tmp
+*.temp
+*.bak
+*.swp
+
+# IDE/OS specific
+.cursor/
+.dist/
